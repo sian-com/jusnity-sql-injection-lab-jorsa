@@ -113,8 +113,67 @@ if set(db) & set(waf):
     print(f"FAIL [4]: waf shares a network with db: {set(db) & set(waf)}", file=sys.stderr); sys.exit(1)
 if not api or not all(api.values()):
     print(f"FAIL [4]: api must be only on internal networks: {api}", file=sys.stderr); sys.exit(1)
-print("NETWORK_ISOLATION_OK")
+print("NETWORK_CONFIG_OK")
 PY
+# 設定値だけでなく、到達できないことを実測する（既定の経路の有無・外部への接続・WAF 側から db への接続）
+has_default_route() {
+  # /proc/net/route の宛先 00000000 が既定の経路。見つかれば 0、無ければ 1、読めなければ 2
+  local out
+  out="$(docker compose exec -T "$1" cat /proc/net/route 2>/dev/null)" || return 2
+  [ -n "$out" ] || return 2
+  printf '%s\n' "$out" | awk 'NR>1 && $2=="00000000"{f=1} END{exit f?0:1}'
+}
+set +e
+has_default_route waf; RC_WAF=$?
+has_default_route api; RC_API=$?
+has_default_route db; RC_DB=$?
+set -e
+echo "DEFAULT_ROUTE rc (0=あり 1=なし): waf=${RC_WAF} api=${RC_API} db=${RC_DB}"
+[ "$RC_WAF" = "0" ] || { echo "FAIL [4]: control failed: waf (edge) should have a default route" >&2; exit 1; }
+[ "$RC_API" = "1" ] || { echo "FAIL [4]: api must not have a default route (rc=${RC_API})" >&2; exit 1; }
+[ "$RC_DB" = "1" ] || { echo "FAIL [4]: db must not have a default route (rc=${RC_DB})" >&2; exit 1; }
+docker compose exec -T api python3 - <<'PY'
+import errno, socket, sys
+fails = []
+for host, port in (("192.0.2.10", 443), ("198.51.100.20", 80)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect((host, port))
+        fails.append(f"{host}:{port} connected")
+    except OSError as e:
+        if e.errno != errno.ENETUNREACH:
+            fails.append(f"{host}:{port} {type(e).__name__} errno={e.errno}")
+        else:
+            print(f"api -> {host}:{port}: ENETUNREACH")
+    finally:
+        s.close()
+if fails:
+    print(f"FAIL [4]: api egress not blocked as expected: {fails}", file=sys.stderr); sys.exit(1)
+PY
+DB_CID="$(docker compose ps -q db)"
+DB_NET="$(docker inspect "$DB_CID" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{"\n"}}{{end}}' | head -n 1)"
+DB_IP="$(docker inspect "$DB_CID" --format "{{(index .NetworkSettings.Networks \"${DB_NET}\").IPAddress}}")"
+DB_IMAGE="$(docker inspect "$DB_CID" --format '{{.Config.Image}}')"
+WAF_NETS="$(docker inspect "$(docker compose ps -q waf)" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')"
+[ -n "$DB_IP" ] && [ -n "$WAF_NETS" ] || { echo "FAIL [4]: could not resolve db IP or waf networks" >&2; exit 1; }
+probe_db() {
+  # pg_isready の終了コード：0=応答あり、2=応答なし
+  docker run --rm --network "$1" "$DB_IMAGE" pg_isready -h "$DB_IP" -p 5432 -t 3 >/dev/null 2>&1
+}
+set +e
+probe_db "$DB_NET"; RC_CTRL=$?
+set -e
+echo "CONTROL: ${DB_NET} -> db ${DB_IP}:5432 pg_isready rc=${RC_CTRL}"
+[ "$RC_CTRL" = "0" ] || { echo "FAIL [4]: control failed: db should be reachable from its own network" >&2; exit 1; }
+for n in $WAF_NETS; do
+  set +e
+  probe_db "$n"; RC_N=$?
+  set -e
+  echo "PROBE: ${n} (waf のネットワーク) -> db ${DB_IP}:5432 pg_isready rc=${RC_N}"
+  [ "$RC_N" = "2" ] || { echo "FAIL [4]: db is reachable (or probe failed) from waf network ${n} (rc=${RC_N})" >&2; exit 1; }
+done
+echo "NETWORK_ISOLATION_MEASURED_OK"
 echo ""
 
 echo "=== [5] コード層(動的): コンテナ内部から直接アプリ(:8000)へ各種SQLiを送信 -> 成立しない（422か0件、500なし、遅延なし、詳細を漏らさない） ==="
@@ -158,15 +217,34 @@ echo "=== [6] コード層(静的): app/*.py の execute() に f文字列・文�
 python3 - app <<'PY'
 import ast, pathlib, sys
 
-def dynamic(node, assigned):
+def static_str(node, assigned, depth=0):
+    # 定数だけで組んだ文字列か（定数・置換なし f文字列・定数同士の + ・定数だけを代入した変数）
+    if depth > 5:
+        return False
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, ast.JoinedStr):
+        return not any(isinstance(v, ast.FormattedValue) for v in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return static_str(node.left, assigned, depth + 1) and static_str(node.right, assigned, depth + 1)
+    if isinstance(node, ast.Name):
+        vals = assigned.get(node.id, [])
+        return bool(vals) and all(static_str(v, assigned, depth + 1) for v in vals)
+    return False
+
+def dynamic(node, assigned, depth=0):
+    if depth > 5:
+        return False
     if isinstance(node, ast.JoinedStr):
         return any(isinstance(v, ast.FormattedValue) for v in node.values)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
-        return not (isinstance(node.left, ast.Constant) and isinstance(node.right, ast.Constant)) or isinstance(node.op, ast.Mod)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return not static_str(node, assigned)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("format", "join"):
         return isinstance(node.func.value, (ast.Constant, ast.JoinedStr))
     if isinstance(node, ast.Name):
-        return any(dynamic(v, set()) for v in assigned.get(node.id, []))
+        return any(dynamic(v, assigned, depth + 1) for v in assigned.get(node.id, []))
     return False
 
 bad = []
@@ -179,6 +257,8 @@ for f in files:
             for t in n.targets:
                 if isinstance(t, ast.Name):
                     assigned.setdefault(t.id, []).append(n.value)
+        elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.value is not None:
+            assigned.setdefault(n.target.id, []).append(n.value)
         elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
             assigned.setdefault(n.target.id, []).append(ast.BinOp(left=n.target, op=n.op, right=n.value))
     for n in ast.walk(tree):
@@ -276,7 +356,7 @@ print("SLOW_SALTED_HASH_OK")
 PY
 echo ""
 
-echo "=== [9] 運用面の最小化: API説明ページ非公開・api は root 以外で動作 ==="
+echo "=== [9] 付随する堅牢化: API説明ページ非公開・api は root 以外で動作 ==="
 for path in /docs /redoc /openapi.json; do
   CODE="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${WAF_PORT}${path}")"
   echo "${path} -> HTTP ${CODE}"
