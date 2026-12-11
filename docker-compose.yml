@@ -1,4 +1,4 @@
-name: jusnity-lab-d13-main
+name: jusnity-lab-d13-solution
 
 services:
   db:
@@ -21,10 +21,9 @@ services:
     volumes:
       - ./app/main.py:/app/main.py:ro
     environment:
-      DATABASE_URL: postgresql://transfer_app:transfer_app_insecure_pass@db:5432/portal_db
-    # 設定漏れ再現：WAFを経由しない直通ポートをホストへ公開してしまっている状態
-    ports:
-      - "127.0.0.1:${LAB_DIRECT_PORT:-20521}:8000"
+      # 修正：最小権限の読み取り専用ロールで接続する
+      DATABASE_URL: postgresql://transfer_readonly:transfer_readonly_pass@db:5432/portal_db
+    # 修正：WAFを経由しない直通ポートのホスト公開を廃止（ゲートウェイ経由のみ）
     depends_on:
       db:
         condition: service_healthy

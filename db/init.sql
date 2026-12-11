@@ -1,10 +1,9 @@
--- 学習・検証用の脆弱構成DB初期化スクリプト（main ブランチ）
+-- 多層修正済みの構成DB初期化スクリプト（solution ブランチ）
 -- すべて架空のサンプルデータ（実在の人物・組合・資格情報とは無関係）
 
--- 後付けの転送サービス用アプリロール。
--- アンチパターン：本体の会員DBと同じデータベースに相乗りし、
--- 全テーブルへの過大な権限を与えてしまっている。
-CREATE ROLE transfer_app WITH LOGIN PASSWORD 'transfer_app_insecure_pass';
+-- 修正：後付けの転送サービス用ロールは、転送ファイル表の参照だけができる
+-- 最小権限の読み取り専用ロールにする（非スーパーユーザー）。
+CREATE ROLE transfer_readonly WITH LOGIN PASSWORD 'transfer_readonly_pass';
 
 -- 転送サービスが扱う転送ファイルのメタ情報（架空10件）
 CREATE TABLE transfer_files (
@@ -17,14 +16,13 @@ CREATE TABLE transfer_files (
 );
 
 -- 本体サイト側の会員資格情報表。
--- 後付けの転送サービスからは本来到達できてはならないが、同じDB・同一ロールから参照できてしまう。
--- 組合が付与し利用者が変更できない共通形式の資格情報という設定（保存形式は教材用の仮定）。
--- main では平文で保存している（アンチパターン）。
+-- 修正：組合付与の資格情報は平文ではなくハッシュ化して保存する（教材用の仮定）。
+-- かつ後付けの転送サービス用ロールからは参照権限を与えない。
 CREATE TABLE member_credentials (
     id SERIAL PRIMARY KEY,
     login_id VARCHAR(32) NOT NULL,
     display_name VARCHAR(64) NOT NULL,
-    assigned_password VARCHAR(128) NOT NULL,
+    assigned_password_hash CHAR(64) NOT NULL,
     member_kind VARCHAR(32) NOT NULL,
     registered_on DATE NOT NULL
 );
@@ -41,18 +39,21 @@ INSERT INTO transfer_files (ref_code, owner_login, file_name, recipient, size_la
 ('TRF-000009', 'member_09', '安全マニュアル_更新.zip',     '京都府教材区 安全衛生室',     '430 MB'),
 ('TRF-000010', 'member_10', '月次レポート_サンプル.zip',   '埼玉県演習市 管理課',         '150 MB');
 
-INSERT INTO member_credentials (login_id, display_name, assigned_password, member_kind, registered_on) VALUES
-('member_01', '山田 太郎', 'Init-Pass-0001', 'regular', '2024-04-01'),
-('member_02', '佐藤 花子', 'Init-Pass-0002', 'regular', '2024-05-12'),
-('member_03', '鈴木 一郎', 'Init-Pass-0003', 'associate', '2024-06-20'),
-('member_04', '高橋 美咲', 'Init-Pass-0004', 'regular', '2024-07-03'),
-('member_05', '田中 健太', 'Init-Pass-0005', 'regular', '2024-08-15'),
-('member_06', '伊藤 裕子', 'Init-Pass-0006', 'associate', '2024-09-27'),
-('member_07', '渡辺 誠',   'Init-Pass-0007', 'regular', '2024-10-09'),
-('member_08', '中村 彩',   'Init-Pass-0008', 'regular', '2024-11-18'),
-('member_09', '小林 翔',   'Init-Pass-0009', 'associate', '2024-12-01'),
-('member_10', '加藤 直美', 'Init-Pass-0010', 'regular', '2025-01-23');
+-- assigned_password_hash は 'Init-Pass-00NN' を SHA-256 でハッシュ化した値（平文は保存しない）
+INSERT INTO member_credentials (login_id, display_name, assigned_password_hash, member_kind, registered_on) VALUES
+('member_01', '山田 太郎', '6983cadd5c2a4fbc48410bb2f6b577fee4e0a6a0497e9b9e8bc8ea32f0f13ff6', 'regular', '2024-04-01'),
+('member_02', '佐藤 花子', '0135c11ac6d5bcee5bceab8e54f3b2f0ef1b374904e5bd3e875dbd4ead25ba58', 'regular', '2024-05-12'),
+('member_03', '鈴木 一郎', 'd7389fe116bf5a9cd380c7974f76ec6dd7be72e39032a7f207f8d91f16c5d20c', 'associate', '2024-06-20'),
+('member_04', '高橋 美咲', '7fc5ae2282f145df09ec070f2daeef0e3a5edfbb8b29da884791db87c2a6114d', 'regular', '2024-07-03'),
+('member_05', '田中 健太', 'aacf0cc5a8c0d46d1ba01e7dfdeba6d06190bdfdc0a119c4f6576ab9a9156217', 'regular', '2024-08-15'),
+('member_06', '伊藤 裕子', '53b07694f795a709056e074c6bb5841237edd7794ead85fcebfffd366ff22057', 'associate', '2024-09-27'),
+('member_07', '渡辺 誠',   'c4041ad287a3243788379d4abce62b511bfac03633a24c42b1187915aae48276', 'regular', '2024-10-09'),
+('member_08', '中村 彩',   '8e4ba7515988e1e1375a50f6b5d5bea98ef75f5fa1c3b2dd42409de6d34bfa58', 'regular', '2024-11-18'),
+('member_09', '小林 翔',   'da79c5f2ffe61b9f839245b17b2ed77f99db6e2b58808eb51f970c52d2f33723', 'associate', '2024-12-01'),
+('member_10', '加藤 直美', '7907ce39f6a6f14c2c2c61e39dc2cfbddbdc2479c0aa4d16183b171a2280dbf2', 'regular', '2025-01-23');
 
--- アンチパターン：後付けの転送サービス用ロールに全テーブルの全権限を付与してしまっている
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO transfer_app;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO transfer_app;
+-- 修正：最小権限。転送ファイル表の SELECT だけを与え、会員資格情報表には触れさせない。
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM transfer_readonly;
+GRANT USAGE ON SCHEMA public TO transfer_readonly;
+GRANT SELECT ON transfer_files TO transfer_readonly;
+-- member_credentials への権限は一切与えない（参照も更新も不可）。

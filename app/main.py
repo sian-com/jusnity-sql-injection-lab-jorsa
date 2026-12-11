@@ -1,24 +1,28 @@
 import os
+import re
 
 import psycopg
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-app = FastAPI(title="Transfer Portal Lookup API (Vulnerable Lab)")
+app = FastAPI(title="Transfer Portal Lookup API (Fixed Lab)")
 
-# 教材用の固定DSN（架空の脆弱環境）。実データ・実資格情報は投入しないこと。
+# 修正：最小権限の読み取り専用ロールで接続する。
 DB_DSN = os.environ.get(
     "DATABASE_URL",
-    "postgresql://transfer_app:transfer_app_insecure_pass@db:5432/portal_db",
+    "postgresql://transfer_readonly:transfer_readonly_pass@db:5432/portal_db",
 )
 
 # このラボ固有のヘルス識別子（別サービスが同ポートに居ないかの判定に使う）
 HEALTH_ID = "jusnity-transfer-portal-lab"
 
+# 受付コードの形式（英数字とハイフンのみ）。想定外の文字は入口で弾く。
+REF_CODE_RE = re.compile(r"^[A-Za-z0-9-]{1,16}$")
+
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": HEALTH_ID, "mode": "vulnerable"}
+    return {"status": "ok", "service": HEALTH_ID, "mode": "fixed"}
 
 
 @app.get("/ready")
@@ -31,7 +35,7 @@ def ready():
         return {
             "status": "ready",
             "service": HEALTH_ID,
-            "mode": "vulnerable",
+            "mode": "fixed",
             "files_seeded": n,
         }
     except Exception:
@@ -43,19 +47,21 @@ def ready():
 @app.get("/api/v1/transfer/lookup")
 def lookup_transfer(ref_code: str = Query(..., description="転送ファイルの受付コード")):
     """
-    後付けの大容量ファイル転送サービスの脆弱な実装を再現したサンプル。
-    1) 利用者入力を文字列結合してSQL文を組み立てている（SQLインジェクション）
-    2) DBエラー詳細をレスポンスにそのまま返している
-    3) 接続ロールが本体の会員資格情報表まで到達できる（相乗り構成）
+    修正版：
+    1) 入力値を入口で検証し、想定外の文字を含むものは 422 で拒否する
+    2) プレースホルダ（パラメータ化クエリ）で受け、SQL 文を文字列結合しない
+    3) DBエラーの詳細は応答に返さない
     """
-    sql = (
-        "SELECT ref_code, owner_login, file_name, recipient, size_label "
-        f"FROM transfer_files WHERE ref_code = '{ref_code}'"
-    )
+    if not REF_CODE_RE.match(ref_code):
+        raise HTTPException(status_code=422, detail="invalid ref_code format")
     try:
         with psycopg.connect(DB_DSN) as conn:
             with conn.cursor() as cur:
-                cur.execute(sql)
+                cur.execute(
+                    "SELECT ref_code, owner_login, file_name, recipient, size_label "
+                    "FROM transfer_files WHERE ref_code = %s",
+                    (ref_code,),
+                )
                 rows = cur.fetchall()
         items = [
             {
@@ -68,9 +74,8 @@ def lookup_transfer(ref_code: str = Query(..., description="転送ファイル�
             for r in rows
         ]
         return {"count": len(items), "items": items}
-    except Exception as exc:
-        # アンチパターン：エラーメッセージとSQL文の情報を外部に返す
+    except Exception:
+        # エラー詳細（SQL文・例外文字列）は外部に出さない
         return JSONResponse(
-            status_code=500,
-            content={"error": "sql_error", "detail": str(exc)},
+            status_code=500, content={"error": "internal_error"}
         )
