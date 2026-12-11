@@ -14,6 +14,9 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+    # 修正：DB は外部へ出られない内部ネットワーク（backend）だけに置く。ポートも公開しない
+    networks:
+      - backend
 
   api:
     build:
@@ -24,6 +27,10 @@ services:
       # 修正：最小権限の読み取り専用ロールで接続する
       DATABASE_URL: postgresql://transfer_readonly:transfer_readonly_pass@db:5432/portal_db
     # 修正：WAFを経由しない直通ポートのホスト公開を廃止（ゲートウェイ経由のみ）
+    # 修正：api は WAF からの内部ネットワーク（app_net）と DB 用の内部ネットワーク（backend）だけに置く
+    networks:
+      - app_net
+      - backend
     depends_on:
       db:
         condition: service_healthy
@@ -34,5 +41,16 @@ services:
       - ./waf/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     ports:
       - "127.0.0.1:${LAB_WAF_PORT:-20520}:80"
+    # 修正：WAF はホスト公開用（edge）と api 用（app_net）にだけ置き、DB には届かない
+    networks:
+      - edge
+      - app_net
     depends_on:
       - api
+
+networks:
+  edge: {}
+  app_net:
+    internal: true
+  backend:
+    internal: true

@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 
@@ -5,7 +6,14 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-app = FastAPI(title="Transfer Portal Lookup API (Fixed Lab)")
+# 修正：API の説明ページ（/docs・/redoc・/openapi.json）は公開しない。
+app = FastAPI(
+    title="Transfer Portal Lookup API (Fixed Lab)",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
+logger = logging.getLogger("transfer_lookup")
 
 # 修正：最小権限の読み取り専用ロールで接続する。
 DB_DSN = os.environ.get(
@@ -75,7 +83,8 @@ def lookup_transfer(ref_code: str = Query(..., description="転送ファイル�
         ]
         return {"count": len(items), "items": items}
     except Exception:
-        # エラー詳細（SQL文・例外文字列）は外部に出さない
+        # エラー詳細（SQL文・例外文字列）は外部に出さず、サーバー側のログにだけ残す
+        logger.exception("transfer lookup failed")
         return JSONResponse(
             status_code=500, content={"error": "internal_error"}
         )

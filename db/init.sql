@@ -16,13 +16,15 @@ CREATE TABLE transfer_files (
 );
 
 -- 本体サイト側の会員資格情報表。
--- 修正：組合付与の資格情報は平文ではなくハッシュ化して保存する（教材用の仮定）。
--- かつ後付けの転送サービス用ロールからは参照権限を与えない。
+-- 修正：組合付与の資格情報は平文ではなく、ソルト付きの遅いハッシュ（bcrypt, cost=12）で保存する。
+-- SHA-256 などの高速ハッシュをソルトなしで使うと総当たりで逆算されやすいため使わない。
+-- かつ後付けの転送サービス用ロールからは一切の権限を与えない。
+-- （DB の共有・本体の表への相乗りは教材用の仮定。実運用では漏洩した資格情報は再発行が前提）
 CREATE TABLE member_credentials (
     id SERIAL PRIMARY KEY,
     login_id VARCHAR(32) NOT NULL,
     display_name VARCHAR(64) NOT NULL,
-    assigned_password_hash CHAR(64) NOT NULL,
+    assigned_password_hash VARCHAR(255) NOT NULL,
     member_kind VARCHAR(32) NOT NULL,
     registered_on DATE NOT NULL
 );
@@ -39,21 +41,27 @@ INSERT INTO transfer_files (ref_code, owner_login, file_name, recipient, size_la
 ('TRF-000009', 'member_09', '安全マニュアル_更新.zip',     '京都府教材区 安全衛生室',     '430 MB'),
 ('TRF-000010', 'member_10', '月次レポート_サンプル.zip',   '埼玉県演習市 管理課',         '150 MB');
 
--- assigned_password_hash は 'Init-Pass-00NN' を SHA-256 でハッシュ化した値（平文は保存しない）
+-- assigned_password_hash は bcrypt（$2b$, cost=12, 行ごとに異なるソルト）の値。平文は保存しない。
 INSERT INTO member_credentials (login_id, display_name, assigned_password_hash, member_kind, registered_on) VALUES
-('member_01', '山田 太郎', '6983cadd5c2a4fbc48410bb2f6b577fee4e0a6a0497e9b9e8bc8ea32f0f13ff6', 'regular', '2024-04-01'),
-('member_02', '佐藤 花子', '0135c11ac6d5bcee5bceab8e54f3b2f0ef1b374904e5bd3e875dbd4ead25ba58', 'regular', '2024-05-12'),
-('member_03', '鈴木 一郎', 'd7389fe116bf5a9cd380c7974f76ec6dd7be72e39032a7f207f8d91f16c5d20c', 'associate', '2024-06-20'),
-('member_04', '高橋 美咲', '7fc5ae2282f145df09ec070f2daeef0e3a5edfbb8b29da884791db87c2a6114d', 'regular', '2024-07-03'),
-('member_05', '田中 健太', 'aacf0cc5a8c0d46d1ba01e7dfdeba6d06190bdfdc0a119c4f6576ab9a9156217', 'regular', '2024-08-15'),
-('member_06', '伊藤 裕子', '53b07694f795a709056e074c6bb5841237edd7794ead85fcebfffd366ff22057', 'associate', '2024-09-27'),
-('member_07', '渡辺 誠',   'c4041ad287a3243788379d4abce62b511bfac03633a24c42b1187915aae48276', 'regular', '2024-10-09'),
-('member_08', '中村 彩',   '8e4ba7515988e1e1375a50f6b5d5bea98ef75f5fa1c3b2dd42409de6d34bfa58', 'regular', '2024-11-18'),
-('member_09', '小林 翔',   'da79c5f2ffe61b9f839245b17b2ed77f99db6e2b58808eb51f970c52d2f33723', 'associate', '2024-12-01'),
-('member_10', '加藤 直美', '7907ce39f6a6f14c2c2c61e39dc2cfbddbdc2479c0aa4d16183b171a2280dbf2', 'regular', '2025-01-23');
+('member_01', '山田 太郎', '$2b$12$bItuG3sxDSnvpWwfySxqZeghGWzFR9rw/4jXmI2YrmpmoQlXJcIsS', 'regular', '2024-04-01'),
+('member_02', '佐藤 花子', '$2b$12$MWryeHb5o6VD2Esd6xfrs.i5C1qAffIhVN78RdPaZjqvSTrZyQVCy', 'regular', '2024-05-12'),
+('member_03', '鈴木 一郎', '$2b$12$upm63vvmJmkWzlMnlq2gU.iYktQCN4Ir7K1v8rJMyc07L2uYIG./G', 'associate', '2024-06-20'),
+('member_04', '高橋 美咲', '$2b$12$GVZEgDMtcHCLo2FNGZj6V.0JJGlWBPyPqTT.Q6PbxJIW.dOWHWwyy', 'regular', '2024-07-03'),
+('member_05', '田中 健太', '$2b$12$GCj46ZZLmdbo5tkjnQVFquoqebSfNqaDoevbR7xHIj5WRGzqUgynq', 'regular', '2024-08-15'),
+('member_06', '伊藤 裕子', '$2b$12$ZLOLPA.JPV4iJ96BLDH38.TbzvqmGBzzf21R89bQ7tVi4ZVbe6dL6', 'associate', '2024-09-27'),
+('member_07', '渡辺 誠',   '$2b$12$huEPmpz1p14KlVt.swETteG9c8SqCvD/qyofmkuy6GPPwV2W4gMt.', 'regular', '2024-10-09'),
+('member_08', '中村 彩',   '$2b$12$YqK./VO9nTrEUB25aLcR6eHJ0C.uopYX0R4/2ge5ejLg87OzDqOo6', 'regular', '2024-11-18'),
+('member_09', '小林 翔',   '$2b$12$HEr6NEOSN3.r5OouLONaK.g01iDdQGfA7dtTxDrm.2gdeIcp8bdB6', 'associate', '2024-12-01'),
+('member_10', '加藤 直美', '$2b$12$Wei8V6M5zyuf8IsQUqUWNef6m7QLlY2F3IFA01gQacEwGiwSrKjjG', 'regular', '2025-01-23');
 
--- 修正：最小権限。転送ファイル表の SELECT だけを与え、会員資格情報表には触れさせない。
+-- 修正：最小権限。
+-- PUBLIC（全ロール）が既定で持つ DB への接続・一時表作成と、public スキーマへの作成権限を外す。
+REVOKE ALL ON DATABASE portal_db FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM transfer_readonly;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM transfer_readonly;
+GRANT CONNECT ON DATABASE portal_db TO transfer_readonly;
 GRANT USAGE ON SCHEMA public TO transfer_readonly;
-GRANT SELECT ON transfer_files TO transfer_readonly;
+-- 転送ファイル表は、API が返す列の SELECT だけを列単位で与える（INSERT/UPDATE/DELETE/TRUNCATE なし）。
+GRANT SELECT (ref_code, owner_login, file_name, recipient, size_label) ON transfer_files TO transfer_readonly;
 -- member_credentials への権限は一切与えない（参照も更新も不可）。
